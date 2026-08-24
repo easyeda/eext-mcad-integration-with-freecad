@@ -2,18 +2,21 @@
 
 # FreeCAD MCAD Integration — EasyEDA Pro Extension
 
-Real-time collaboration between EasyEDA Pro and FreeCAD for PCB 3D models via WebSocket. Supports model export, bidirectional position sync, cross-highlight, and delete sync.
+Real-time collaboration between EasyEDA Pro and FreeCAD for PCB 3D models and 3D enclosures via WebSocket. Supports model export, bidirectional position sync, cross-highlight, delete sync, and 3D enclosure sync.
 
 ## Features
 
 | Feature | Description |
 | --- | --- |
 | 3D Model Export | Transfer PCB STEP models to FreeCAD in chunks, supports large files |
+| 3D Enclosure Export | Send 3D enclosure STEP files to FreeCAD (supports ZIP auto-extraction) |
 | Download Script | Save the FreeCAD macro script to local with one click |
-| Bidirectional Position Sync | Drag a component in EDA → FreeCAD follows, and vice versa |
+| PCB Position Sync | Drag a component in EDA → FreeCAD follows, and vice versa |
+| Enclosure Auto Sync | Automatically sync 3D enclosure modifications to FreeCAD (one-way) |
 | Cross-Highlight | Click a component on one side, the other side auto-focuses |
 | Delete Sync | Delete a component in EDA, FreeCAD removes it simultaneously |
 | Designator Rename | Mapping auto-updates after renaming |
+| Z-Axis Auto Alignment | PCB board center auto-aligned to the upper/lower enclosure junction |
 | Import Heartbeat | Continuously sends progress during large file import to prevent timeout |
 
 ***
@@ -93,17 +96,24 @@ Ensure the FreeCAD macro script is running, then in EDA:
 
 > **Note:** Large files (many components, complex 3D models) may take several minutes to import. During import, the FreeCAD interface will be unresponsive — this is normal. The background heartbeat keeps the connection alive and will not disconnect.
 
-### 2. Enable Bidirectional Interaction
+### 2. Export 3D Enclosure to FreeCAD
 
-After exporting the model, you can enable bidirectional interaction for real-time sync:
+> **Prerequisite:** You must first complete [PCB 3D model export](#1-export-3d-model-to-freecad) before importing the enclosure. Z-axis auto-alignment relies on the imported PCB bare board as a reference. If no PCB model exists in the document, alignment cannot be performed.
 
-1. Click menu **FreeCAD MCAD Integration** → **Enable Bidirectional Interaction**
+1. Draw 3D enclosure primitives (upper/lower shell outlines, etc.) in the PCB Editor
+2. Click menu **FreeCAD MCAD Integration** → **Export 3D Enclosure to FreeCAD**
+3. The enclosure STEP file is sent to FreeCAD and imported into the same document as the PCB![](images/14.jpg)
+4. After import, Z-axis auto-alignment is performed automatically: using the PCB bare board center as reference, the enclosure Z-axis position is adjusted so the PCB board is centered at the upper/lower enclosure junction
 
-![Menu click location](images/3.jpg)
 
+![](images/15.jpg)
+### 3. Enable PCB Sync
+
+After exporting the PCB model, you can enable PCB sync for real-time bidirectional component position sync:
+
+1. Click menu **FreeCAD MCAD Integration** → **Enable PCB Sync**
 2. EDA automatically maps component designators to FreeCAD 3D objects (three-round matching: exact match → regex match → position match)
-3. After mapping succeeds, you'll see "Bidirectional interaction started"
-![Bidirectional interaction started](images/7.jpg)
+3. After mapping succeeds, you'll see "PCB sync started"
 
 Now you can:
 
@@ -114,22 +124,61 @@ Now you can:
 
 ![Bidirectional sync effect](images/9.jpg)
 
-### 3. Stop Bidirectional Interaction
+### 4. Enable Enclosure Sync
 
-1. Click menu **FreeCAD MCAD Integration** → **Stop Bidirectional Interaction**
-   ![Bidirectional interaction stopped](images/10.jpg)
-2. All mappings and listeners will be cleared
+After enabling enclosure sync, modifications to the 3D enclosure in EasyEDA Pro will automatically sync to FreeCAD:
 
-### 4. Connection Management
+1. Click menu **FreeCAD MCAD Integration** → **Enable Enclosure Sync**
+2. On first enable, the current enclosure is synced immediately
+3. After that, modifying enclosure primitives triggers automatic sync after 1s of no new changes
+
+> **Note:** Enclosure sync is one-way (EasyEDA Pro → FreeCAD). Reverse sync from FreeCAD to EasyEDA Pro is not supported. The design purpose is to sync the enclosure to FreeCAD for more detailed enclosure machining (such as hole refinement, assembly feature addition, wall thickness adjustment, etc.).
+
+### 5. Stop Sync
+
+- Click **FreeCAD MCAD Integration** → **Stop PCB Sync** to stop PCB position sync
+- Click **FreeCAD MCAD Integration** → **Stop Enclosure Sync** to stop enclosure auto sync
+- Both syncs can be enabled/stopped independently without affecting each other
+
+### 6. Connection Management
 
 | Menu Option | Function |
 | --- | --- |
 | Export 3D to FreeCAD | Auto-connect + chunked upload + import |
-| Enable Bidirectional Interaction | Start real-time bidirectional sync |
-| Stop Bidirectional Interaction | Stop sync and clear mappings |
+| Export 3D Enclosure to FreeCAD | Send 3D enclosure STEP file + Z-axis auto-alignment |
+| Enable PCB Sync | Start real-time bidirectional component position sync |
+| Stop PCB Sync | Stop PCB position sync |
+| Enable Enclosure Sync | Start 3D enclosure modification auto sync (one-way) |
+| Stop Enclosure Sync | Stop enclosure auto sync |
 | Connect to FreeCAD | Manually establish WebSocket connection |
 | Disconnect from FreeCAD | Disconnect (menu provided by EDA extension framework) |
 | Check FreeCAD Connection | View current connection status |
+
+![](images/13.jpg)
+
+***
+
+## Known Limitations
+
+### 1. Enclosure Sync Loading Progress Bar
+
+**Symptom:** Each time the 3D enclosure is modified and synced to FreeCAD, EasyEDA Pro displays a loading progress bar.
+
+**Cause:** The EasyEDA Pro `get3DShellFile` API regenerates the complete STEP file on the server each time it is called, which triggers the loading indicator. This is inherent API behavior and cannot be suppressed by the extension.
+
+**Difference from PCB Sync:** PCB sync only generates the STEP file on first export; subsequent position syncs only send lightweight coordinate update messages (tens of bytes) that do not trigger the loading progress bar. Enclosure sync involves geometric shape changes, so the STEP file must be regenerated each time.
+
+### 2. Enclosure Sync is One-Way
+
+**Symptom:** Enclosure sync only supports EasyEDA Pro → FreeCAD direction. Reverse sync from FreeCAD to EasyEDA Pro is not supported.
+
+**Design Purpose:** The goal of enclosure sync is to transfer enclosure models designed in EasyEDA Pro to FreeCAD for more detailed enclosure machining (such as hole refinement, assembly feature addition, wall thickness adjustment, and other mechanical design operations). These operations typically do not need to be synced back to ECAD.
+
+### 3. Enclosure Sync Debounce and Throttle
+
+- After modifying the enclosure, wait 1s with no new changes before sync is triggered (debounce)
+- Minimum 3 seconds between syncs (throttle), preventing sync storms from high-frequency modifications
+- If the enclosure is modified again during sync, it will automatically retry after the current sync completes
 
 ***
 
@@ -142,6 +191,8 @@ Now you can:
 | File Transfer | 512KB chunked Base64 encoding, supports large files |
 | Threading | FreeCAD main thread (QTimer) + WebSocket async thread + message queue |
 | Import Heartbeat | Background heartbeat thread sends progress every 2 seconds to prevent timeout during large file import |
+| Enclosure Sync | Event-driven (onPcbPrimitiveChange), 1s debounce + 3s throttle |
+| Change Detection | File size + first 1KB content fingerprint dual detection, skips unchanged content |
 
 ***
 
@@ -210,8 +261,7 @@ pcb-export-to-freeCad/
 │   └── index.ts                         # EDA extension main logic (TypeScript)
 ├── script/
 │   ├── Interactive-with-easyeda.py      # FreeCAD WebSocket server (Python macro)
-│   ├── eda_api_reference.md             # EDA extension API reference manual
-│   └── PCB-FreeCAD双向协同实践.md         # Technical blog article
+│   └── eda_api_reference.md             # EDA extension API reference manual
 ├── config/
 │   ├── esbuild.common.ts                # Build config
 │   └── esbuild.prod.ts
