@@ -144,6 +144,37 @@ const arrayBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
 
 **⚠️ 大文件处理：** PCB 的 STEP 文件可能超过 20MB。不要用 `Array.from(new Uint8Array(buffer))` 编码成 JSON（体积膨胀约 300%），应使用 **分片 Base64 传输**（见踩坑记录 #6）。
 
+### `get3DShellFile(fileName?, fileType?)` → `Promise<File | undefined>`
+
+获取 PCB 的 3D 外壳文件（上盖/下盖）。需先在 PCB 中通过 **放置 → 3D外壳** 菜单绘制 3D 外壳图元。
+
+| 参数        | 类型     | 说明                               |
+| --------- | ------ | -------------------------------- |
+| fileName  | string | （可选）文件名                          |
+| fileType  | 'stl' \| 'step' \| 'obj' | （可选）文件类型 |
+
+**返回值：** `Promise<File | undefined>` — 3D 外壳文件数据，如果没有绘制外壳图元则返回 `undefined`。
+
+**示例：**
+
+```typescript
+// 导出 STEP 格式 3D 外壳
+const shellFile = await eda.pcb_ManufactureData.get3DShellFile('shell', 'step');
+if (!shellFile)
+    throw new Error('无法获取3D外壳文件，请先在PCB中绘制3D外壳图元');
+
+// 读取为 ArrayBuffer
+const arrayBuffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+        if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+        else reject(new Error('FileReader返回的不是ArrayBuffer'));
+    };
+    reader.onerror = () => reject(reader.error || new Error('文件读取失败'));
+    reader.readAsArrayBuffer(shellFile);
+});
+```
+
 ***
 
 ## 七、PCB 元件操作 `eda.pcb_PrimitiveComponent`
@@ -411,6 +442,7 @@ Base64 编码仅 **33% 体积膨胀**（vs 原来的 ~300%），且单条消息�
 | `sys_Storage`         | `setExtensionUserConfig`          | 写入持久化配置                |
 | `sys_WebSocket`       | `register` / `send` / `close`    | WebSocket 通信           |
 | `pcb_ManufactureData` | `get3DFile`                       | 获取 PCB 3D STEP 模型文件    |
+| `pcb_ManufactureData` | `get3DShellFile`                  | 获取 3D 外壳文件（STEP/STL/OBJ）  |
 | `pcb_PrimitiveComponent` | `getAll` / `get`               | 获取元件                   |
 | `pcb_PrimitiveComponent` | `setState_*` + `done()`        | 修改元件属性                 |
 | `pcb_Event`           | `addPrimitiveEventListener`       | 监听图元事件（移动/删除/修改等）      |

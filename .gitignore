@@ -7,3 +7,5 @@
 /node_modules/
 /.eslintcache
 debug.log
+
+script/__pycache__/

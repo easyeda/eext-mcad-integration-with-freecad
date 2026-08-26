@@ -1,3 +1,10 @@
+# 1.3.0
+
+- 新增「导出3D外壳到FreeCAD」功能：将 PCB 中绘制的 3D 外壳 STEP 文件同步到 FreeCAD
+- 外壳导入到当前活动文档（与 PCB 同文档），不清除已有对象， PCB 默认居中
+- 使用 `eda.pcb_ManufactureData.get3DShellFile` API 获取 3D 外壳文件
+- 更新多语言支持（中文/英文）
+
 # 1.2.2
 
 - 使用新的logo

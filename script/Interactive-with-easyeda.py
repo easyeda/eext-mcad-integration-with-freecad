@@ -122,6 +122,7 @@ class ChunkedUploadSession:
         self.received_chunks = 0
         self.received_bytes = 0
         self.start_time = time.time()
+        self.is_shell = False  # 标识是否为3D外壳文件
 
     def write_chunk(self, index, chunk_data):
         self.file_handle.write(chunk_data)
@@ -160,6 +161,7 @@ class WebSocketPCBServer:
         self.last_positions = {}       # label → {x, y, z, yaw, pitch, roll}
         self.designator_groups = {}   # designator → [label1, label2, ...] 同组对象一起移动
         self.center_offset = {'x': 0, 'y': 0, 'z': 0}  # 居中偏移量
+        self.shell_object_names = set()  # 跟踪外壳对象，便于刷新时删除旧对象
         self.monitor_active = False
         self.monitor_timer = None
         self.last_update_source = None  # 防止循环更新: 'eda' 或 None
@@ -274,6 +276,7 @@ class WebSocketPCBServer:
             filename = data.get('filename')
             total_size = data.get('totalSize')
             total_chunks = data.get('totalChunks')
+            is_shell = data.get('isShell', False)
 
             if not all([session_id, filename, total_size, total_chunks]):
                 await self.send_error(websocket, "分片上传参数不完整")
@@ -286,11 +289,12 @@ class WebSocketPCBServer:
                 del self.active_uploads[old_session_id]
             self._last_upload_session = session_id
 
-            temp_dir = tempfile.mkdtemp(prefix="pcb_step_")
+            temp_dir = tempfile.mkdtemp(prefix="pcb_step_" if not is_shell else "shell_step_")
             session = ChunkedUploadSession(session_id, filename, total_size, total_chunks, temp_dir)
+            session.is_shell = is_shell
             self.active_uploads[session_id] = session
 
-            print(f"[分片上传] 开始: {filename}, 总大小={total_size}, 分片数={total_chunks}")
+            print(f"[分片上传] 开始: {filename}, 总大小={total_size}, 分片数={total_chunks}, isShell={is_shell}")
             await websocket.send(json.dumps({
                 "type": "upload_started",
                 "sessionId": session_id
@@ -346,23 +350,268 @@ class WebSocketPCBServer:
                     'filename': session.filename,
                     'sync': data.get('sync', False),
                     'session_id': session_id,
+                    'is_shell': getattr(session, 'is_shell', False),
                 }
                 self.message_queue.put(import_task)
                 del self.active_uploads[session_id]
         except Exception as e:
             await self.send_error(websocket, f"分片处理错误: {str(e)}")
 
-    def import_step_file(self, file_path, sync=False):
-        """在主线程中调用，导入STEP文件到FreeCAD"""
+    def import_step_file(self, file_path, sync=False, is_shell=False):
+        """在主线程中调用，导入STEP文件到FreeCAD
+
+        参数:
+            file_path: STEP 文件路径
+            sync: 同步模式（清除旧对象后重新导入 PCB）
+            is_shell: 是否为 3D 外壳文件。外壳会插入到当前活动文档（与 PCB 同文档），
+                      不清除已有对象，不重新居中，以保持与 PCB 的相对位置。
+
+        返回:
+            True 表示成功，字符串表示错误信息
+        """
         try:
             import FreeCAD
             import ImportGui
 
-            print(f"导入STEP文件: {file_path}")
+            print(f"导入STEP文件: {file_path}, is_shell={is_shell}")
+
+            # 诊断：检查文件信息
+            file_size = os.path.getsize(file_path)
+            print(f"[诊断] 文件大小: {file_size} 字节 ({file_size/1024:.1f} KB)")
+            if file_size == 0:
+                return "文件为空！get3DShellFile 可能返回了空数据，请确认PCB中已绘制3D外壳图元"
+
+            # 读取文件头部检测格式
+            with open(file_path, 'rb') as f:
+                header = f.read(200)
+            header_str = header.decode('ascii', errors='replace')
+            print(f"[诊断] 文件头部: {repr(header[:80])}")
+
+            is_step = header_str.startswith('ISO-10303-21') or header_str.startswith('ISO 10303-21')
+
+            if is_shell:
+                # get3DShellFile 返回的是 ZIP 包，内含多个 STEP 文件（上盖/下盖等）
+                # 需要先解压再导入
+                is_zip = header[:4] == b'PK\x03\x04'
+                step_files = []
+
+                if is_zip:
+                    print("[诊断] 文件是 ZIP 格式，正在解压...")
+                    import zipfile
+                    extract_dir = os.path.join(os.path.dirname(file_path), "extracted")
+                    os.makedirs(extract_dir, exist_ok=True)
+                    with zipfile.ZipFile(file_path, 'r') as zf:
+                        zf.extractall(extract_dir)
+                        step_files = [os.path.join(extract_dir, f) for f in zf.namelist()
+                                      if f.lower().endswith(('.step', '.stp'))]
+                    print(f"[诊断] 解压完成，发现 {len(step_files)} 个 STEP 文件: {[os.path.basename(f) for f in step_files]}")
+                else:
+                    step_files = [file_path]
+
+                if not step_files:
+                    return "ZIP 中未找到 STEP 文件"
+
+                # 外壳模式：插入到当前活动文档
+                doc = FreeCAD.ActiveDocument
+                if not doc:
+                    doc = FreeCAD.newDocument("Shell")
+                    print(f"[诊断] 创建新文档: {doc.Name}")
+
+                # 删除旧外壳对象（刷新模式）
+                if self.shell_object_names:
+                    print(f"[诊断] 删除旧外壳对象: {len(self.shell_object_names)} 个")
+                    for name in list(self.shell_object_names):
+                        try:
+                            old = doc.getObject(name)
+                            if old:
+                                doc.removeObject(name)
+                        except Exception:
+                            pass
+                    self.shell_object_names.clear()
+
+                # 记录导入前的对象列表
+                obj_before = set(obj.Name for obj in doc.Objects)
+
+                total_added = 0
+                for sf in step_files:
+                    before = len(doc.Objects)
+                    try:
+                        ImportGui.insert(sf, doc.Name)
+                        added = len(doc.Objects) - before
+                        total_added += added
+                        print(f"[诊断] 已导入 {os.path.basename(sf)}: +{added} 对象")
+                    except Exception as e:
+                        print(f"[警告] 导入 {os.path.basename(sf)} 失败: {e}")
+
+                # 记录新导入的外壳对象，并删除与PCB重复的对象
+                existing_labels = {obj.Label for obj in doc.Objects if obj.Name in obj_before}
+                duplicates_removed = 0
+                for obj in list(doc.Objects):
+                    if obj.Name not in obj_before:
+                        # 如果新对象的Label与已有对象相同，说明是PCB场景的副本，删除
+                        if obj.Label in existing_labels:
+                            try:
+                                doc.removeObject(obj.Name)
+                                duplicates_removed += 1
+                            except Exception:
+                                pass
+                        else:
+                            # 真正的外壳几何体（如 Open CASCADE STEP translator 对象）
+                            self.shell_object_names.add(obj.Name)
+
+                if duplicates_removed > 0:
+                    msg = f"[外壳导入] 删除了 {duplicates_removed} 个重复的PCB对象，保留 {len(self.shell_object_names)} 个外壳对象"
+                    print(msg)
+                    FreeCAD.Console.PrintMessage(msg + "\n")
+
+                # 诊断：打印外壳对象列表
+                for name in self.shell_object_names:
+                    obj = doc.getObject(name)
+                    if obj:
+                        print(f"[外壳诊断] shell_object: Name={name}, Label={obj.Label}")
+
+                # 注意：不调用 doc.recompute()，避免对象多时卡死。Placement 变更无需 recompute 即可生效。
+
+                print(f"3D外壳导入完成，共新增 {total_added} 个对象，文档 '{doc.Name}' 共 {len(doc.Objects)} 个对象")
+
+                # Z轴对齐：将PCB对齐到上下壳交界处（靠近上盖）
+                # 优化方案：移动少量外壳对象（2-4个）下移，等效于大量PCB对象上移
+                # 避免遍历/修改 1000+ 个PCB对象导致FreeCAD卡死崩溃
+                # 安全检查：跳过BoundBox值异常（如1e+90）的对象，避免移动距离过大导致崩溃
+                try:
+                    # 合理坐标范围（mm），超出此范围的BoundBox视为损坏
+                    COORD_LIMIT = 10000.0
+
+                    def _sane_bbox(bb):
+                        """检查BoundBox是否在合理范围内，过滤损坏的垃圾值"""
+                        if not bb.isValid():
+                            return False
+                        for val in (bb.XMin, bb.XMax, bb.YMin, bb.YMax, bb.ZMin, bb.ZMax):
+                            if val != val:  # NaN check
+                                return False
+                            if abs(val) > COORD_LIMIT:
+                                return False
+                        return True
+
+                    upper_shell_z_min = None
+                    for name in self.shell_object_names:
+                        obj = doc.getObject(name)
+                        if obj and hasattr(obj, 'Shape') and obj.Shape and hasattr(obj.Shape, 'BoundBox'):
+                            bb = obj.Shape.BoundBox
+                            if _sane_bbox(bb):
+                                if upper_shell_z_min is None or bb.ZMin > upper_shell_z_min:
+                                    upper_shell_z_min = bb.ZMin
+                            else:
+                                print(f"[Z轴对齐] 跳过异常外壳对象: {obj.Label}, ZMin={bb.ZMin}, ZMax={bb.ZMax}")
+
+                    # 找PCB裸板对象：优先找薄板（Z厚度<2mm），避免选中含元器件的复合对象
+                    pcb_board_obj = None
+                    pcb_board_xy_area = 0
+                    skipped_abnormal = 0
+                    # 第一轮：找薄板对象（Z厚度<2mm，XY面积最大）
+                    for obj in doc.Objects:
+                        if obj.Name in obj_before:
+                            try:
+                                if hasattr(obj, 'Shape') and obj.Shape and hasattr(obj.Shape, 'BoundBox'):
+                                    bb = obj.Shape.BoundBox
+                                    if _sane_bbox(bb):
+                                        z_thickness = bb.ZMax - bb.ZMin
+                                        xy_area = (bb.XMax - bb.XMin) * (bb.YMax - bb.YMin)
+                                        if z_thickness < 2.0 and xy_area > pcb_board_xy_area:
+                                            pcb_board_xy_area = xy_area
+                                            pcb_board_obj = obj
+                                    else:
+                                        skipped_abnormal += 1
+                            except Exception:
+                                pass
+                    # 第二轮：如果没找到薄板，回退到找XY面积最大的对象
+                    if pcb_board_obj is None:
+                        print("[Z轴对齐] 未找到薄板对象，回退到最大XY面积对象")
+                        for obj in doc.Objects:
+                            if obj.Name in obj_before:
+                                try:
+                                    if hasattr(obj, 'Shape') and obj.Shape and hasattr(obj.Shape, 'BoundBox'):
+                                        bb = obj.Shape.BoundBox
+                                        if _sane_bbox(bb):
+                                            xy_area = (bb.XMax - bb.XMin) * (bb.YMax - bb.YMin)
+                                            if xy_area > pcb_board_xy_area:
+                                                pcb_board_xy_area = xy_area
+                                                pcb_board_obj = obj
+                                except Exception:
+                                    pass
+                    if skipped_abnormal > 0:
+                        print(f"[Z轴对齐] 跳过 {skipped_abnormal} 个BoundBox异常的PCB对象")
+
+                    # 用板子的Z顶部（ZMax）做对齐基准
+                    if pcb_board_obj is not None:
+                        board_bb = pcb_board_obj.Shape.BoundBox
+                        board_z_top = board_bb.ZMax
+                        print(f"[Z轴对齐] 识别裸板: {pcb_board_obj.Label}, XY面积={pcb_board_xy_area:.1f}mm², "
+                              f"板子Z=[{board_bb.ZMin:.2f}, {board_bb.ZMax:.2f}], 顶部={board_z_top:.2f}")
+                    else:
+                        board_z_top = None
+
+                    if upper_shell_z_min is not None and board_z_top is not None:
+                        # 对齐板子顶部到上壳底部（上下壳交界处）
+                        z_correction = upper_shell_z_min - board_z_top
+                        # 安全检查：移动距离必须在合理范围内
+                        if abs(z_correction) > COORD_LIMIT:
+                            msg = f"[Z轴对齐] 中止：移动距离过大 ({z_correction:.2f}mm)，可能存在异常对象"
+                            print(msg)
+                            FreeCAD.Console.PrintMessage(msg + "\n")
+                        elif abs(z_correction) > 0.1:
+                            # 反向移动外壳：外壳下移 z_correction，等效板子上移 z_correction
+                            # 只需移动 self.shell_object_names 中的少量对象（2-4个）
+                            msg = f"[Z轴对齐] 上壳Z_min={upper_shell_z_min:.2f}, 板子Z顶部={board_z_top:.2f}, 外壳下移={z_correction:.2f}mm, 外壳对象数={len(self.shell_object_names)}"
+                            print(msg)
+                            FreeCAD.Console.PrintMessage(msg + "\n")
+                            moved = 0
+                            for name in self.shell_object_names:
+                                try:
+                                    obj = doc.getObject(name)
+                                    if obj and hasattr(obj, 'Placement'):
+                                        old_base = obj.Placement.Base
+                                        obj.Placement.Base = FreeCAD.Vector(old_base.x, old_base.y, old_base.z - z_correction)
+                                        moved += 1
+                                except Exception:
+                                    pass
+                            print(f"[Z轴对齐] 完成，下移 {moved} 个外壳对象")
+                            FreeCAD.Console.PrintMessage(f"[Z轴对齐] 完成，下移 {moved} 个外壳对象\n")
+
+                            # 诊断：验证板子对象是否仍存在且可见
+                            if pcb_board_obj:
+                                try:
+                                    board_still_exists = doc.getObject(pcb_board_obj.Name) is not None
+                                    board_visibility = getattr(pcb_board_obj, 'ViewObject', None)
+                                    board_vis = board_visibility.Visibility if board_visibility else 'N/A'
+                                    print(f"[Z轴诊断] 板子对象: Name={pcb_board_obj.Name}, Label={pcb_board_obj.Label}, "
+                                          f"仍存在={board_still_exists}, 可见={board_vis}")
+                                except Exception as diag_e:
+                                    print(f"[Z轴诊断] 检查板子失败: {diag_e}")
+                        else:
+                            msg = f"[Z轴对齐] 板子已在正确位置 (偏移={z_correction:.2f}mm)"
+                            print(msg)
+                            FreeCAD.Console.PrintMessage(msg + "\n")
+                    else:
+                        msg = f"[Z轴对齐] 无法计算对齐 (upper_shell_z_min={upper_shell_z_min}, board_z_top={board_z_top})"
+                        print(msg)
+                        FreeCAD.Console.PrintMessage(msg + "\n")
+                except Exception as e:
+                    print(f"[Z轴对齐] 失败: {e}")
+                    FreeCAD.Console.PrintMessage(f"[Z轴对齐] 失败: {e}\n")
+
+                try:
+                    import FreeCADGui
+                    FreeCADGui.ActiveDocument.ActiveView.viewIsometric()
+                    FreeCADGui.SendMsgToActiveView("ViewFit")
+                except Exception as e:
+                    print(f"视图调整失败（不影响导入）: {e}")
+
+                return True
 
             if sync and self.designator_map:
                 # 同步模式：清除旧对象，在同一文档中插入新模型
-                doc = FreeCAD.getActiveDocument()
+                doc = FreeCAD.ActiveDocument
                 if doc:
                     obj_names = []
                     for obj in list(doc.Objects):
@@ -389,13 +638,24 @@ class WebSocketPCBServer:
 
             doc = FreeCAD.ActiveDocument
             if doc is None:
-                print("错误: 导入后没有活动文档")
-                return False
+                return "导入后没有活动文档"
 
             num_objects = len(doc.Objects)
             print(f"导入成功，共 {num_objects} 个对象")
 
-            self.center_model(doc)
+            # 诊断：打印PCB各对象的边界框
+            for obj in doc.Objects:
+                try:
+                    if hasattr(obj, 'Shape') and obj.Shape and hasattr(obj.Shape, 'BoundBox'):
+                        bb = obj.Shape.BoundBox
+                        msg = f"[PCB诊断] {obj.Label}: X=[{bb.XMin:.2f},{bb.XMax:.2f}] Y=[{bb.YMin:.2f},{bb.YMax:.2f}] Z=[{bb.ZMin:.2f},{bb.ZMax:.2f}]"
+                        print(msg)
+                        FreeCAD.Console.PrintMessage(msg + "\n")
+                except:
+                    pass
+
+            # 不居中 PCB，保留原始 EasyEDA 坐标
+            self.center_offset = {'x': 0, 'y': 0, 'z': 0}
 
             try:
                 doc.recompute()
@@ -414,7 +674,17 @@ class WebSocketPCBServer:
             print(f"导入失败: {e}")
             import traceback
             traceback.print_exc()
-            return False
+            # 诊断：导入失败时输出文件信息
+            diag = f"{e}"
+            try:
+                file_size = os.path.getsize(file_path)
+                with open(file_path, 'rb') as f:
+                    header = f.read(80)
+                diag = f"{e} | 文件大小:{file_size} 头部:{repr(header[:40])}"
+                print(f"[诊断-失败] {diag}")
+            except Exception:
+                pass
+            return diag
 
     def center_model(self, doc):
         """将文档中所有对象居中到原点"""
@@ -1115,11 +1385,13 @@ class WebSocketPCBServer:
                     self.import_in_progress = True
                     self.import_start_time = time.time()
                     session_id = msg.get('session_id')
+                    is_shell = msg.get('is_shell', False)
 
                     # 通知客户端导入开始
                     self.send_to_clients({
                         "type": "import_started",
                         "sessionId": session_id,
+                        "fileType": "shell" if is_shell else "pcb",
                     })
 
                     # 启动心跳线程，在主线程被 ImportGui 阻塞期间持续发送进度
@@ -1130,14 +1402,16 @@ class WebSocketPCBServer:
                     )
                     heartbeat_thread.start()
 
-                    success = self.import_step_file(msg['file_path'], msg.get('sync', False))
+                    result = self.import_step_file(msg['file_path'], msg.get('sync', False), is_shell)
+                    success = (result is True)
 
                     self.import_in_progress = False
                     result_msg = {
                         "type": "import_complete" if success else "error",
                         "details": "success" if success else None,
-                        "message": "STEP import false" if not success else None,
+                        "message": result if not success else None,
                         "sessionId": session_id,
+                        "fileType": "shell" if is_shell else "pcb",
                     }
                     self.send_to_clients(result_msg)
 
@@ -1302,6 +1576,11 @@ server.start_server()
 if is_freecad_environment():
     print("FreeCAD环境已检测，服务器已启动")
     print("请在嘉立创EDA中点击'连接FreeCAD'")
+    import FreeCAD
+    FreeCAD.Console.PrintMessage("=" * 50 + "\n")
+    FreeCAD.Console.PrintMessage("[版本] v1.3.0\n")
+    FreeCAD.Console.PrintMessage("[提示] 请打开此Report View查看诊断信息\n")
+    FreeCAD.Console.PrintMessage("=" * 50 + "\n")
 
     # 使用QTimer在FreeCAD主线程中轮询消息队列
     try:

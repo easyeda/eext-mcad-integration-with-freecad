@@ -34,5 +34,11 @@
 	"FreeCAD脚本已保存，请在FreeCAD中打开该文件运行": "FreeCAD script saved, please open it in FreeCAD to run",
 	"保存脚本失败: ${1}": "Failed to save script: ${1}",
 	"成功": "Success",
+	"正在获取3D外壳STEP文件...": "Getting 3D shell STEP file...",
+	"3D外壳文件获取成功: ${1} (${2} KB)": "3D shell file obtained successfully: ${1} (${2} KB)",
+	"无法获取3D外壳文件，请先在PCB中绘制3D外壳图元": "Cannot get 3D shell file, please draw 3D shell primitives in PCB first",
+	"正在发送3D外壳到FreeCAD: ${1} KB": "Sending 3D shell to FreeCAD: ${1} KB",
+	"导出3D外壳失败: ${1}": "3D shell export failed: ${1}",
+	"3D外壳导入完成: ${1}": "3D shell import completed: ${1}",
 	"这是一个示例 IFrame 页面": "This is a sample IFrame page"
 }

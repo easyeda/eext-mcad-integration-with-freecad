@@ -1,15 +1,18 @@
 {
 	"FreeCAD机电协同": "FreeCAD机电协同",
 	"导出3D到FreeCAD": "导出3D到FreeCAD",
+	"导出3D外壳到FreeCAD": "导出3D外壳到FreeCAD",
 	"启用双向交互": "启用双向交互",
 	"停止双向交互": "停止双向交互",
 	"下载脚本文件": "下载脚本文件",
 	"连接FreeCAD": "连接FreeCAD",
 	"断开FreeCAD": "断开FreeCAD",
-	"通过WebSocket将PCB 3D模型发到FreeCAD进行查看和编辑": "通过WebSocket将PCB 3D模型发到FreeCAD进行查看和编辑",
+	"通过WebSocket将PCB 3D模型及3D外壳发到FreeCAD进行查看和编辑": "通过WebSocket将PCB 3D模型及3D外壳发到FreeCAD进行查看和编辑",
 	"FreeCAD": "FreeCAD",
 	"PCB": "PCB",
 	"STEP": "STEP",
 	"3D": "3D",
-	"WebSocket": "WebSocket"
+	"WebSocket": "WebSocket",
+	"Shell": "Shell",
+	"外壳": "外壳"
 }
